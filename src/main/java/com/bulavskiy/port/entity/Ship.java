@@ -1,111 +1,101 @@
 package com.bulavskiy.port.entity;
 
-import com.bulavskiy.port.res.BerthManager;
-import com.bulavskiy.port.res.Port;
-import com.bulavskiy.port.state.*;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
-
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import com.bulavskiy.port.resource.Port;
+import com.bulavskiy.port.state.FinishedState;
+import com.bulavskiy.port.state.InitialState;
+import com.bulavskiy.port.state.ServiceState;
+import com.bulavskiy.port.state.ShipState;
+
 public class Ship implements Callable<Boolean> {
+    private static final Logger log = LogManager.getLogger(Ship.class);
 
-  private static final Logger log = LogManager.getLogger();
+    private final Port port = Port.getInstance();
+    private final String name;
+    private final int capacity;
+    private int currentContainers;
+    private int containersToTake;
+    private int containersToLeave;
+    private ShipState state;
 
-  private final int shipId;
-  private final int maxCapacity;
-  private int currentContainers;
-  private final boolean needsLoading;
-
-  private ShipState state;
-
-  private final Port port = Port.getInstance();
-  private final BerthManager berthManager = BerthManager.getInstance();
-
-  public Ship(int shipId, int maxCapacity, int currentContainers, boolean needsLoading) {
-    this.shipId = shipId;
-    this.maxCapacity = maxCapacity;
-    this.currentContainers = currentContainers;
-    this.needsLoading = needsLoading;
-
-    this.state = new InitialState(this);
-    log.info("Ship {} created. Capacity: {}, Load: {}, Action: {}",
-            shipId, maxCapacity, currentContainers, needsLoading ? "LOAD" : "UNLOAD");
-  }
-
-  @Override
-  public Boolean call() {
-    Thread.currentThread().setName("Ship-" + shipId);
-    log.info("{} begins journey to port.", Thread.currentThread().getName());
-
-    try {
-      berthManager.acquireBerth();
-
-      serveShip();
-
-      berthManager.releaseBerth();
-
-      setState(new FinishedState(this));
-      log.info("{} completed service and left port. Remaining containers: {}",
-              Thread.currentThread().getName(), currentContainers);
-
-      return true;
-
-    } catch (InterruptedException e) {
-      log.error("{} interrupted during wait or service.", Thread.currentThread().getName());
-      Thread.currentThread().interrupt();
-      return false;
-    } catch (Exception e) {
-      log.error("{} unexpected error occurred: {}", Thread.currentThread().getName(), e.getMessage());
-      return false;
-    }
-  }
-
-  private void serveShip() throws InterruptedException {
-    setState(new ServiceState(this));
-
-    if (needsLoading) {
-      int needed = maxCapacity - currentContainers;
-      int actualLoaded = port.unloadContainers(needed);
-
-      currentContainers += actualLoaded;
-      log.info("{} LOADED {} containers. Total: {}",
-              Thread.currentThread().getName(), actualLoaded, currentContainers);
-
-    } else {
-      int toUnload = currentContainers;
-      int actualUnloaded = port.loadContainers(toUnload);
-
-      currentContainers -= actualUnloaded;
-      log.info("{} UNLOADED {} containers. Remaining: {}",
-              Thread.currentThread().getName(), actualUnloaded, currentContainers);
+    public Ship(String name, int containersToTake, int containersToLeave, int capacity) {
+        this.name = name;
+        this.containersToTake = containersToTake;
+        this.containersToLeave = containersToLeave;
+        this.capacity = capacity;
+        this.currentContainers = containersToLeave;
+        this.state = new InitialState(this);
     }
 
-    TimeUnit.SECONDS.sleep(2);
-  }
+    public String getName() {
+        return name;
+    }
 
-  public void setState(ShipState newState) {
-    this.state = newState;
-  }
+    public int getCapacity() {
+        return capacity;
+    }
 
-  public int getShipId() {
-    return shipId;
-  }
+    public int getCurrentContainers() {
+        return currentContainers;
+    }
 
-  public int getMaxCapacity() {
-    return maxCapacity;
-  }
+    public void setState(ShipState state) {
+        this.state = state;
+    }
 
-  public int getCurrentContainers() {
-    return currentContainers;
-  }
+    @Override
+    public Boolean call() {
+        Thread.currentThread().setName(this.name);
+        state.handle();
+        log.info("{} starts task (Take: {}, Leave: {}, Capacity: {}).", name, containersToTake, containersToLeave, capacity);
 
-  public boolean isNeedsLoading() {
-    return needsLoading;
-  }
+        try {
+            port.acquireBerth();
+            setState(new ServiceState(this));
+            state.handle();
 
-  public ShipState getState() {
-    return state;
-  }
+            while (containersToTake > 0 || containersToLeave > 0) {
+                boolean isChanged = false;
+
+                if (containersToLeave > 0 && currentContainers > 0) {
+                    int actualUnloaded = port.loadContainers(1);
+                    if (actualUnloaded > 0) {
+                        containersToLeave -= actualUnloaded;
+                        currentContainers -= actualUnloaded;
+                        isChanged = true;
+                    }
+                } else if (containersToTake > 0 && currentContainers < capacity) {
+                    int actualLoaded = port.unloadContainers(1);
+                    if (actualLoaded > 0) {
+                        containersToTake -= actualLoaded;
+                        currentContainers += actualLoaded;
+                        isChanged = true;
+                    }
+                }
+
+                if (isChanged) {
+                    TimeUnit.MILLISECONDS.sleep(10);
+                } else {
+                    break;
+                }
+            }
+
+            setState(new FinishedState(this));
+            state.handle();
+            log.info("{} finished task. Containers remaining to take: {}, to leave: {}", name, containersToTake, containersToLeave);
+
+            port.releaseBerth();
+            return true;
+
+        } catch (InterruptedException e) {
+            log.error("{} was interrupted.", name);
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
 }
